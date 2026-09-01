@@ -344,6 +344,44 @@ def _parse_json_list(stdout: str) -> List[dict]:
     return [item for item in data if isinstance(item, dict)]
 
 
+def _thread_context(event: dict) -> Tuple[Optional[str], Optional[str]]:
+    """Return the Buzz thread root and immediate reply parent for an event.
+
+    Buzz uses NIP-10 ``e`` tags with ``root`` and ``reply`` markers. A
+    Top-level events have no thread root yet. Gateway interim output carries
+    the triggering event as ``reply_to_message_id``; replies inside an
+    existing thread carry the stable root separately.
+    """
+    root_id: Optional[str] = None
+    reply_id: Optional[str] = None
+    unmarked_ids: List[str] = []
+    tags = event.get("tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            if not isinstance(tag, (list, tuple)) or len(tag) < 2 or tag[0] != "e":
+                continue
+            target = str(tag[1] or "").strip()
+            if not target:
+                continue
+            marker = str(tag[3] or "").strip().lower() if len(tag) > 3 else ""
+            if marker == "root" and root_id is None:
+                root_id = target
+            elif marker == "reply":
+                reply_id = target
+            elif not marker:
+                unmarked_ids.append(target)
+
+    # Legacy NIP-10 events may omit markers. The first e-tag is the root and
+    # the last is the immediate parent; a single e-tag serves both roles.
+    if root_id is None and unmarked_ids:
+        root_id = unmarked_ids[0]
+    if reply_id is None and unmarked_ids:
+        reply_id = unmarked_ids[-1]
+
+    thread_id = root_id or reply_id
+    return thread_id, reply_id
+
+
 # ---------------------------------------------------------------------------
 # Buzz Adapter
 # ---------------------------------------------------------------------------
@@ -627,7 +665,12 @@ class BuzzAdapter(BasePlatformAdapter):
         if not content:
             return SendResult(success=False, error="Empty message")
         args = ["messages", "send", "--channel", str(chat_id), "--content", "-"]
-        reply_target = reply_to or (metadata or {}).get("thread_id")
+        meta = metadata or {}
+        reply_target = (
+            meta.get("thread_id")
+            or meta.get("reply_to_message_id")
+            or reply_to
+        )
         if reply_target:
             args += ["--reply-to", str(reply_target)]
         code, out, err = await self._run_cli(args, input_text=content)
@@ -699,8 +742,14 @@ class BuzzAdapter(BasePlatformAdapter):
                 "--file", str(local),
                 "--content", "-",
             ]
-            if reply_to:
-                args += ["--reply-to", str(reply_to)]
+            meta = metadata or {}
+            reply_target = (
+                meta.get("thread_id")
+                or meta.get("reply_to_message_id")
+                or reply_to
+            )
+            if reply_target:
+                args += ["--reply-to", str(reply_target)]
             code, out, err = await self._run_cli(args, input_text=caption or "")
             if code != 0:
                 return SendResult(success=False, error=_cli_error_message(err, code), retryable=code == 2)
@@ -1070,6 +1119,7 @@ class BuzzAdapter(BasePlatformAdapter):
         # open with "@Chip" even though no mention is required there, so the
         # strip applies to both chat types.
         dispatch_text = self._strip_mention(content)
+        thread_id, reply_to_message_id = _thread_context(event)
 
         await self._dispatch_message(
             text=dispatch_text,
@@ -1079,6 +1129,9 @@ class BuzzAdapter(BasePlatformAdapter):
             user_name=await self._resolve_user_name(pubkey),
             message_id=event_id,
             created_at=created_at,
+            thread_id=thread_id,
+            reply_to_message_id=reply_to_message_id,
+            raw_message=event,
         )
 
     # ── DM classification (issue #68871) ──────────────────────────────────
@@ -1242,6 +1295,9 @@ class BuzzAdapter(BasePlatformAdapter):
         user_name: str,
         message_id: str,
         created_at: int,
+        thread_id: Optional[str],
+        reply_to_message_id: Optional[str],
+        raw_message: dict,
     ) -> None:
         """Build a MessageEvent and hand it to the base class handler."""
         if not self._message_handler:
@@ -1253,13 +1309,17 @@ class BuzzAdapter(BasePlatformAdapter):
             chat_type=chat_type,
             user_id=user_id,
             user_name=user_name,
+            thread_id=thread_id,
+            message_id=message_id,
         )
 
         event = MessageEvent(
             text=text,
             message_type=MessageType.TEXT,
             source=source,
+            raw_message=raw_message,
             message_id=message_id,
+            reply_to_message_id=reply_to_message_id,
             timestamp=datetime.fromtimestamp(created_at) if created_at else datetime.now(),
         )
 

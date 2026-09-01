@@ -273,6 +273,53 @@ class TestMentionGating:
         assert adapter._dispatched == []
 
 
+class TestThreadRouting:
+    @pytest.fixture
+    def adapter(self):
+        adapter = _make_adapter({"require_mention": False})
+        adapter._channel_names[CHANNEL] = "general"
+        adapter._channel_state[CHANNEL] = {
+            "chat_type": "group",
+            "last_ts": 0,
+            "seen": {},
+        }
+        adapter._user_names[OTHER_PUBKEY] = "Other"
+        adapter._events = []
+
+        async def capture(event):
+            adapter._events.append(event)
+
+        adapter._message_handler = AsyncMock()
+        adapter.handle_message = capture
+        adapter.send_reaction = AsyncMock(return_value=True)
+        return adapter
+
+    @pytest.mark.asyncio
+    async def test_top_level_request_has_no_existing_thread_root(self, adapter):
+        event = _event("request-event", content="start this task")
+
+        await adapter._handle_event(CHANNEL, adapter._channel_state[CHANNEL], event)
+
+        dispatched = adapter._events[0]
+        assert dispatched.source.thread_id is None
+        assert dispatched.reply_to_message_id is None
+
+    @pytest.mark.asyncio
+    async def test_in_thread_request_preserves_root_and_reply_context(self, adapter):
+        event = _event("follow-up", content="continue in this thread")
+        event["tags"].extend([
+            ["e", "root-event", "", "root"],
+            ["e", "immediate-parent", "", "reply"],
+        ])
+
+        await adapter._handle_event(CHANNEL, adapter._channel_state[CHANNEL], event)
+
+        dispatched = adapter._events[0]
+        assert dispatched.source.thread_id == "root-event"
+        assert dispatched.reply_to_message_id == "immediate-parent"
+        assert dispatched.raw_message == event
+
+
 # ── DM classification via p-tags (issue #68871) ──────────────────────────
 #
 # `buzz dms list` returns [] on some hosted relays, so DM conversations leak
@@ -428,6 +475,42 @@ class TestBuzzAdapterSend:
         assert stdin_text == "hello **markdown**"
         # Our own event id is marked seen for echo suppression
         assert "evt123" in adapter._channel_state[CHANNEL]["seen"]
+
+    @pytest.mark.asyncio
+    async def test_interim_output_uses_triggering_message_as_thread_anchor(self):
+        adapter = _make_adapter()
+        cli = _ScriptedCli()
+        cli.script("messages", "send", {"accepted": True, "event_id": "evt-progress"})
+        adapter._run_cli = cli
+
+        await adapter.send(
+            CHANNEL,
+            "working",
+            metadata={"reply_to_message_id": "request-event"},
+        )
+
+        args, _stdin = cli.calls[0]
+        assert args[args.index("--reply-to") + 1] == "request-event"
+
+    @pytest.mark.asyncio
+    async def test_existing_thread_root_beats_immediate_reply_anchor(self):
+        adapter = _make_adapter()
+        cli = _ScriptedCli()
+        cli.script("messages", "send", {"accepted": True, "event_id": "evt-reply"})
+        adapter._run_cli = cli
+
+        await adapter.send(
+            CHANNEL,
+            "answer",
+            reply_to="latest-child",
+            metadata={
+                "thread_id": "stable-root",
+                "reply_to_message_id": "latest-child",
+            },
+        )
+
+        args, _stdin = cli.calls[0]
+        assert args[args.index("--reply-to") + 1] == "stable-root"
 
 
     @pytest.mark.asyncio
