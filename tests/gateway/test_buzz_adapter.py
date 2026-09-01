@@ -41,6 +41,7 @@ _ENV_VARS = (
     "BUZZ_CHANNELS",
     "BUZZ_HOME_CHANNEL",
     "BUZZ_ALLOWED_USERS",
+    "BUZZ_FREE_RESPONSE_USERS",
     "BUZZ_ALLOW_ALL_USERS",
     "BUZZ_POLL_INTERVAL",
     "BUZZ_CLI_PATH",
@@ -237,6 +238,27 @@ class TestMentionGating:
     async def test_unaddressed_channel_message_ignored(self, adapter):
         await self._poll_with(adapter, _event("e1", content="just chatting", created_at=10))
         assert adapter._dispatched == []
+
+    @pytest.mark.asyncio
+    async def test_configured_free_response_user_dispatches_without_mention(self):
+        adapter = _make_adapter({"free_response_users": [OTHER_PUBKEY]})
+        adapter._dispatched = []
+
+        async def capture(**kwargs):
+            adapter._dispatched.append(kwargs)
+
+        adapter._dispatch_message = capture
+        adapter._message_handler = AsyncMock()
+        adapter._channel_state[CHANNEL] = {
+            "chat_type": "group", "last_ts": 0, "seen": {},
+        }
+
+        await self._poll_with(
+            adapter,
+            _event("e1", pubkey=OTHER_PUBKEY, content="start this work", created_at=10),
+        )
+
+        assert [item["message_id"] for item in adapter._dispatched] == ["e1"]
 
     @pytest.mark.asyncio
     async def test_name_mention_dispatched(self, adapter):

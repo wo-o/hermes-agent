@@ -392,6 +392,22 @@ class BuzzAdapter(BasePlatformAdapter):
             _rm_cfg = _rm_raw
         self.require_mention = str(_rm_cfg).strip().lower() not in ("false", "0", "no", "off")
 
+        # Selected trusted users may start work in shared channels without an
+        # @mention while every other sender remains mention-gated. This is
+        # intentionally separate from allowed_users: free-response users must
+        # still pass the normal allow-list below.
+        raw_free_response = (
+            os.getenv("BUZZ_FREE_RESPONSE_USERS")
+            or extra.get("free_response_users", [])
+        )
+        if isinstance(raw_free_response, str):
+            raw_free_response = raw_free_response.split(",")
+        self._free_response_pubkeys: set = {
+            normalized
+            for entry in raw_free_response
+            if isinstance(entry, str) and (normalized := _normalize_user_ref(entry))
+        }
+
         # Inbound transport: "auto" (WebSocket with poll fallback, default),
         # "websocket" (require WS; fail connect when it can't authenticate),
         # or "poll" (CLI polling only). Env (BUZZ_TRANSPORT) overrides
@@ -1035,7 +1051,12 @@ class BuzzAdapter(BasePlatformAdapter):
         # In shared channels, respond only when addressed — unless
         # require_mention is disabled, in which case respond to every message.
         # DMs always dispatch.
-        if not is_dm and self.require_mention and not self._is_mentioned(content):
+        if (
+            not is_dm
+            and self.require_mention
+            and pubkey not in self._free_response_pubkeys
+            and not self._is_mentioned(content)
+        ):
             return
 
         # Adapter-level allow-list (the gateway applies BUZZ_ALLOWED_USERS /
