@@ -978,18 +978,21 @@ def _end_observation(observation: Any, *, output: Any = None, metadata: Optional
                      usage_details: Optional[dict] = None, cost_details: Optional[dict] = None) -> None:
     if observation is None:
         return
-    try:
-        update_kwargs: Dict[str, Any] = {}
-        if output is not None:
-            update_kwargs["output"] = output
-        if metadata:
-            update_kwargs["metadata"] = metadata
-        if usage_details:
-            update_kwargs["usage_details"] = usage_details
-        if cost_details:
-            update_kwargs["cost_details"] = cost_details
-        if update_kwargs:
+    update_kwargs: Dict[str, Any] = {}
+    if output is not None:
+        update_kwargs["output"] = output
+    if metadata:
+        update_kwargs["metadata"] = metadata
+    if usage_details:
+        update_kwargs["usage_details"] = usage_details
+    if cost_details:
+        update_kwargs["cost_details"] = cost_details
+    if update_kwargs:
+        try:
             observation.update(**update_kwargs)
+        except Exception as exc:  # pragma: no cover - fail-open
+            _debug(f"update observation failed: {exc}")
+    try:
         observation.end()
     except Exception as exc:  # pragma: no cover - fail-open
         _debug(f"end observation failed: {exc}")

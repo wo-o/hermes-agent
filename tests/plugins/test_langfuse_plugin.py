@@ -730,6 +730,45 @@ class TestTurnTraceIsolation:
         assert mod._TRACE_STATE == {}
         assert root.end_calls == 1
 
+    def test_child_update_failure_still_ends_once_without_duplicate_cleanup(self, monkeypatch):
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+
+        class _Child:
+            def __init__(self): self.end_calls = 0
+            def update(self, **kw): raise RuntimeError("update failed")
+            def end(self, **kw): self.end_calls += 1
+
+        class _Root:
+            def update(self, **kw): pass
+            def update_trace(self, **kw): pass
+            def end(self, **kw): pass
+
+        class _Client:
+            def flush(self): pass
+
+        child = _Child()
+        task_id = "task-child-update-error"
+        session_id = "session-child-update-error"
+        turn_id = "turn-child-update-error"
+        task_key = mod._trace_key(task_id, session_id, turn_id=turn_id)
+        state = mod.TraceState(trace_id="trace-error", root_ctx=None, root_span=_Root())
+        state.generations[mod._request_key(1)] = child
+        mod._TRACE_STATE[task_key] = state
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: _Client())
+
+        for content in ("done", "done again"):
+            mod.on_post_llm_call(
+                task_id=task_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                api_call_count=1,
+                assistant_content_chars=len(content),
+            )
+
+        assert mod._TRACE_STATE == {}
+        assert child.end_calls == 1
+
 
 # ---------------------------------------------------------------------------
 # Placeholder-credential guard (#23823).
