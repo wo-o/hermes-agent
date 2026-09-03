@@ -1,9 +1,11 @@
 """Tests for the bundled observability/langfuse plugin."""
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
 import sys
+import threading
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -379,18 +381,13 @@ class TestTurnTraceIsolation:
         surviving = sorted(int(k.rsplit("turn", 1)[1]) for k in mod._TRACE_STATE)
         assert surviving == list(range(42, 50))
 
-    def test_finish_trace_exits_root_context_manager(self, monkeypatch):
-        """_finish_trace must call root_ctx.__exit__(), not just root_span.end().
+    def test_root_context_manager_is_closed_when_trace_starts(self, monkeypatch):
+        """Fallback SDK context managers must not outlive their start hook.
 
-        Regression for the "Exception ignored in: <generator>" traceback
-        on CLI exit.  The plugin enters the root observation's context
-        manager (start_as_current_observation(...).__enter__()) but must
-        also exit it; otherwise the generator is left suspended and is
-        only unwound when the GC collects it during interpreter teardown.
-        By then opentelemetry.trace.Span has been set to None, and the
-        generator's close() -> use_span.__exit__ -> isinstance(span, Span)
-        raises TypeError: isinstance() arg 2 must be a type.  Exiting the
-        context manager here unwinds the generator while modules are intact.
+        Entering and immediately exiting with ``end_on_exit=False`` leaves the
+        root observation open for explicit ``end()`` while releasing the
+        ContextVar token in its owning Context. This avoids both interpreter
+        teardown errors and cross-context detach failures.
         """
         mod = self._fresh_plugin()
         started: list = []
@@ -423,15 +420,315 @@ class TestTurnTraceIsolation:
 
         monkeypatch.setattr(mod, "_get_langfuse", lambda: _TrackingClient())
 
-        self._run_turn(mod, session="sess-exit", turn_n=1, finalize=True)
+        self._run_turn(mod, session="sess-exit", turn_n=1, finalize=False)
 
         assert exited, (
-            "_finish_trace did not call root_ctx.__exit__; the generator is "
-            "left suspended and will raise TypeError on GC at interpreter "
-            "teardown when opentelemetry.trace.Span is None"
+            "_start_root_trace retained an entered context manager; it must "
+            "release the ContextVar token before returning"
         )
         assert len(exited) == 1
         assert exited[0] == (None, None, None)
+        state = next(iter(mod._TRACE_STATE.values()))
+        assert state.root_ctx is None
+
+    def test_cross_context_finish_does_not_detach_root_context(self, monkeypatch, caplog):
+        """A trace may finish in a different asyncio Context than it started.
+
+        OpenTelemetry context-manager tokens are bound to the Context where
+        ``__enter__`` ran. Exiting that manager from another task emits
+        ``ValueError: ... was created in a different Context``. The plugin's
+        stored trace lifecycle must therefore be context-independent.
+        """
+        from opentelemetry import trace
+
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+
+        class _Root:
+            def update(self, **kw): pass
+            def update_trace(self, **kw): pass
+            def end(self, **kw): pass
+            def start_observation(self, **kw): return _Root()
+
+        class _RootCM:
+            def __init__(self):
+                self._otel_context = trace.use_span(
+                    trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT),
+                    end_on_exit=False,
+                )
+
+            def __enter__(self):
+                self._otel_context.__enter__()
+                return _Root()
+
+            def __exit__(self, *exc):
+                return self._otel_context.__exit__(*exc)
+
+        class _Client:
+            def create_trace_id(self, seed=None):
+                return f"trace::{seed}"
+
+            def start_as_current_observation(self, **kw):
+                return _RootCM()
+
+            def flush(self): pass
+
+        client = _Client()
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        async def run_cross_context_finish():
+            self._run_turn(mod, session="sess-cross-context", turn_n=1, finalize=False)
+            task_key = next(iter(mod._TRACE_STATE))
+            await asyncio.create_task(asyncio.to_thread(mod._finish_trace, task_key))
+
+        with caplog.at_level(logging.ERROR, logger="opentelemetry.context"):
+            asyncio.run(run_cross_context_finish())
+
+        assert mod._TRACE_STATE == {}
+        assert not any(
+            "different Context" in record.getMessage()
+            or "different Context" in (record.exc_text or "")
+            for record in caplog.records
+        )
+
+    @pytest.mark.parametrize("cleanup", ["evict", "atexit"])
+    def test_cross_context_cleanup_does_not_detach_root_context(
+        self, monkeypatch, caplog, cleanup
+    ):
+        """Eviction and atexit cleanup must share the safe root lifecycle."""
+        from opentelemetry import trace
+
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+
+        class _Root:
+            def update(self, **kw): pass
+            def update_trace(self, **kw): pass
+            def end(self, **kw): pass
+            def start_observation(self, **kw): return _Root()
+
+        class _RootCM:
+            def __init__(self):
+                self._otel_context = trace.use_span(
+                    trace.NonRecordingSpan(trace.INVALID_SPAN_CONTEXT),
+                    end_on_exit=False,
+                )
+
+            def __enter__(self):
+                self._otel_context.__enter__()
+                return _Root()
+
+            def __exit__(self, *exc):
+                return self._otel_context.__exit__(*exc)
+
+        class _Client:
+            def create_trace_id(self, seed=None): return f"trace::{seed}"
+            def start_as_current_observation(self, **kw): return _RootCM()
+            def flush(self): pass
+
+        client = _Client()
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        async def run_cross_context_cleanup():
+            self._run_turn(mod, session="sess-cleanup", turn_n=1, finalize=False)
+            if cleanup == "evict":
+                monkeypatch.setattr(mod, "_MAX_TRACE_STATE", 1)
+
+                def evict():
+                    with mod._STATE_LOCK:
+                        mod._evict_stale_locked()
+
+                await asyncio.create_task(asyncio.to_thread(evict))
+            else:
+                await asyncio.create_task(asyncio.to_thread(mod._finalize_all_traces))
+
+        with caplog.at_level(logging.ERROR, logger="opentelemetry.context"):
+            asyncio.run(run_cross_context_cleanup())
+
+        assert mod._TRACE_STATE == {}
+        assert not any(
+            "different Context" in record.getMessage()
+            or "different Context" in (record.exc_text or "")
+            for record in caplog.records
+        )
+
+    def test_concurrent_turns_keep_independent_root_lifecycles(self, monkeypatch):
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+        started = []
+        ended = []
+        events_lock = threading.Lock()
+        barrier = threading.Barrier(8)
+
+        class _Child:
+            def update(self, **kw): pass
+            def end(self, **kw): pass
+
+        class _Root:
+            def __init__(self, trace_id): self.trace_id = trace_id
+            def update(self, **kw): pass
+            def update_trace(self, **kw): pass
+            def end(self, **kw):
+                with events_lock:
+                    ended.append(self.trace_id)
+            def start_observation(self, **kw): return _Child()
+
+        class _Client:
+            def create_trace_id(self, seed=None): return f"trace::{seed}"
+            def start_observation(self, **kw):
+                trace_id = kw["trace_context"]["trace_id"]
+                with events_lock:
+                    started.append(trace_id)
+                return _Root(trace_id)
+            def flush(self): pass
+
+        client = _Client()
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        def run_turn(n):
+            barrier.wait()
+            self._run_turn(mod, session=f"sess-concurrent-{n}", turn_n=1, finalize=True)
+
+        threads = [threading.Thread(target=run_turn, args=(n,)) for n in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        assert mod._TRACE_STATE == {}
+        assert len(started) == len(set(started)) == 8
+        assert sorted(ended) == sorted(started)
+
+    def test_same_context_finish_ends_and_flushes_once(self, monkeypatch):
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+        events = []
+
+        class _Child:
+            def update(self, **kw): pass
+            def end(self, **kw): events.append("child_end")
+
+        class _Root:
+            def update(self, **kw): pass
+            def update_trace(self, **kw): pass
+            def end(self, **kw): events.append("end")
+            def start_observation(self, **kw): return _Child()
+
+        class _Client:
+            def create_trace_id(self, seed=None): return f"trace::{seed}"
+            def start_observation(self, **kw): return _Root()
+            def flush(self): events.append("flush")
+
+        client = _Client()
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: client)
+
+        self._run_turn(mod, session="sess-same-context", turn_n=1, finalize=True)
+        task_key = mod._trace_key(
+            "sess-same-context",
+            "sess-same-context",
+            turn_id="sess-same-context:sess-same-context:turn1",
+        )
+        mod._finish_trace(task_key)
+
+        assert mod._TRACE_STATE == {}
+        assert events.count("end") == 1
+        assert events.count("flush") == 1
+
+    def test_start_observation_exception_is_fail_open_without_state(self, monkeypatch):
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+
+        class _Client:
+            def create_trace_id(self, seed=None): return f"trace::{seed}"
+            def start_observation(self, **kw): raise RuntimeError("start failed")
+            def start_as_current_observation(self, **kw): raise RuntimeError("fallback failed")
+
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: _Client())
+
+        self._run_turn(mod, session="sess-start-error", turn_n=1, finalize=False)
+
+        assert mod._TRACE_STATE == {}
+
+    def test_propagation_exception_before_root_start_retries_once(self, monkeypatch):
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+        starts = []
+
+        class _Root:
+            def update(self, **kw): pass
+            def update_trace(self, **kw): pass
+            def end(self, **kw): pass
+            def start_observation(self, **kw): return _Root()
+
+        class _Client:
+            def create_trace_id(self, seed=None): return f"trace::{seed}"
+            def start_observation(self, **kw):
+                starts.append(kw)
+                return _Root()
+            def flush(self): pass
+
+        class _Propagation:
+            def __enter__(self): raise RuntimeError("propagation failed")
+            def __exit__(self, *exc): return False
+
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: _Client())
+        monkeypatch.setattr(mod, "propagate_attributes", lambda **kw: _Propagation())
+
+        self._run_turn(mod, session="sess-propagation-error", turn_n=1, finalize=False)
+
+        assert len(starts) == 1
+        assert len(mod._TRACE_STATE) == 1
+
+    def test_root_start_exception_is_not_retried_or_stored(self, monkeypatch):
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+        starts = []
+
+        class _Client:
+            def create_trace_id(self, seed=None): return f"trace::{seed}"
+            def start_observation(self, **kw):
+                starts.append(kw)
+                raise RuntimeError("partial root start failed")
+
+        class _Propagation:
+            def __enter__(self): return None
+            def __exit__(self, *exc): return False
+
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: _Client())
+        monkeypatch.setattr(mod, "propagate_attributes", lambda **kw: _Propagation())
+
+        self._run_turn(mod, session="sess-root-error", turn_n=1, finalize=False)
+
+        assert len(starts) == 1
+        assert mod._TRACE_STATE == {}
+
+    def test_end_and_flush_exceptions_are_fail_open_without_duplicate_end(self, monkeypatch):
+        mod = self._fresh_plugin()
+        mod._TRACE_STATE.clear()
+
+        class _Root:
+            def __init__(self): self.end_calls = 0
+            def update(self, **kw): raise RuntimeError("update failed")
+            def update_trace(self, **kw): raise RuntimeError("update trace failed")
+            def end(self, **kw):
+                self.end_calls += 1
+                raise RuntimeError("end failed")
+
+        class _Client:
+            def flush(self): raise RuntimeError("flush failed")
+
+        root = _Root()
+        task_key = "task:end-error"
+        mod._TRACE_STATE[task_key] = mod.TraceState(
+            trace_id="trace-error", root_ctx=None, root_span=root
+        )
+        monkeypatch.setattr(mod, "_get_langfuse", lambda: _Client())
+
+        mod._finish_trace(task_key, output={"content": "done"})
+        mod._finish_trace(task_key, output={"content": "done again"})
+
+        assert mod._TRACE_STATE == {}
+        assert root.end_calls == 1
 
 
 # ---------------------------------------------------------------------------

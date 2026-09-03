@@ -902,6 +902,31 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
     if session_id:
         trace_ctx["session_id"] = session_id
 
+    def start_root_observation() -> Any:
+        start_kwargs = {
+            "trace_context": trace_ctx,
+            "name": "Hermes turn",
+            "as_type": "chain",
+            "input": trace_input,
+            "metadata": metadata,
+        }
+        start_observation = getattr(client, "start_observation", None)
+        if callable(start_observation):
+            return start_observation(**start_kwargs)
+
+        # Compatibility with older SDKs and lightweight test clients. Enter
+        # and exit in the same Context immediately; end_on_exit=False leaves
+        # the returned observation open without retaining a ContextVar token.
+        root_ctx = client.start_as_current_observation(
+            **start_kwargs,
+            end_on_exit=False,
+        )
+        root_span = root_ctx.__enter__()
+        root_ctx.__exit__(None, None, None)
+        return root_span
+
+    root_span = None
+    root_start_attempted = False
     if propagate_attributes is not None:
         try:
             with propagate_attributes(
@@ -909,35 +934,21 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
                 trace_name="Hermes turn",
                 tags=["hermes", "langfuse"],
             ):
-                root_ctx = client.start_as_current_observation(
-                    trace_context=trace_ctx,
-                    name="Hermes turn",
-                    as_type="chain",
-                    input=trace_input,
-                    metadata=metadata,
-                    end_on_exit=False,
-                )
-                root_span = root_ctx.__enter__()
-        except Exception:
-            root_ctx = client.start_as_current_observation(
-                trace_context=trace_ctx,
-                name="Hermes turn",
-                as_type="chain",
-                input=trace_input,
-                metadata=metadata,
-                end_on_exit=False,
-            )
-            root_span = root_ctx.__enter__()
+                root_start_attempted = True
+                root_span = start_root_observation()
+        except Exception as exc:
+            _debug(f"propagate attributes failed: {exc}")
+            # If root creation itself failed inside the propagation scope,
+            # retrying here could create/export the same root twice after a
+            # partial SDK failure. Let the hook's fail-open boundary drop this
+            # trace instead; a propagation-only failure happens before the
+            # body and is safe to retry once without propagation.
+            if root_span is None and root_start_attempted:
+                raise
+            if root_span is None:
+                root_span = start_root_observation()
     else:
-        root_ctx = client.start_as_current_observation(
-            trace_context=trace_ctx,
-            name="Hermes turn",
-            as_type="chain",
-            input=trace_input,
-            metadata=metadata,
-            end_on_exit=False,
-        )
-        root_span = root_ctx.__enter__()
+        root_span = start_root_observation()
 
     # SDK v3 uses update_trace() (not set_trace_io). Failures must never block
     # the rest of the turn — the observation still carries input from start.
@@ -947,7 +958,7 @@ def _start_root_trace(task_key: str, *, task_id: str, session_id: str, platform:
         _debug(f"update_trace(input) failed: {exc}")
 
     _debug(f"started trace {trace_id} for {task_key}")
-    return TraceState(trace_id=trace_id, root_ctx=root_ctx, root_span=root_span)
+    return TraceState(trace_id=trace_id, root_ctx=None, root_span=root_span)
 
 
 def _start_child_observation(state: TraceState, *, client: Langfuse, name: str, as_type: str,
@@ -1174,19 +1185,23 @@ def on_pre_llm_call(*, task_id: str = "", session_id: str = "", platform: str = 
     with _STATE_LOCK:
         state = _TRACE_STATE.get(task_key)
         if state is None:
-            state = _start_root_trace(
-                task_key,
-                task_id=task_id,
-                session_id=session_id,
-                platform=platform,
-                provider=provider,
-                model=model,
-                api_mode=api_mode,
-                messages=messages,
-                client=client,
-                turn_id=turn_id,
-                api_request_id=api_request_id,
-            )
+            try:
+                state = _start_root_trace(
+                    task_key,
+                    task_id=task_id,
+                    session_id=session_id,
+                    platform=platform,
+                    provider=provider,
+                    model=model,
+                    api_mode=api_mode,
+                    messages=messages,
+                    client=client,
+                    turn_id=turn_id,
+                    api_request_id=api_request_id,
+                )
+            except Exception as exc:  # pragma: no cover - fail-open
+                _debug(f"start root trace failed: {exc}")
+                return
             _evict_stale_locked()
             _TRACE_STATE[task_key] = state
         state.last_updated_at = time.time()
@@ -1333,19 +1348,23 @@ def on_pre_llm_request(
     with _STATE_LOCK:
         state = _TRACE_STATE.get(task_key)
         if state is None:
-            state = _start_root_trace(
-                task_key,
-                task_id=task_id,
-                session_id=session_id,
-                platform=platform,
-                provider=provider,
-                model=model,
-                api_mode=api_mode,
-                messages=input_messages,
-                client=client,
-                turn_id=turn_id,
-                api_request_id=api_request_id,
-            )
+            try:
+                state = _start_root_trace(
+                    task_key,
+                    task_id=task_id,
+                    session_id=session_id,
+                    platform=platform,
+                    provider=provider,
+                    model=model,
+                    api_mode=api_mode,
+                    messages=input_messages,
+                    client=client,
+                    turn_id=turn_id,
+                    api_request_id=api_request_id,
+                )
+            except Exception as exc:  # pragma: no cover - fail-open
+                _debug(f"start root trace failed: {exc}")
+                return
             _evict_stale_locked()
             _TRACE_STATE[task_key] = state
         state.last_updated_at = time.time()
